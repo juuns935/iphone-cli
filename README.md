@@ -206,6 +206,8 @@ Scripts, MCP and batch also take an object: `{label, label_contains, label_regex
 
 A pending read returns `ok: true` and CLI exit code 3 so that shell chains stop before using a missing screen. `batch`, `script` and `run` follow the same table (1 when nothing went out). The one `ok: false` with `outcome: "done"` is `scroll --until` that did not find its target: the scrolls did go out, so it is not `not_sent`; the result has `error.code: "not_found"`, `found: false`, exit code 1. Trying again is safe, but the screen has moved by those scrolls.
 
+A caller that ends `iph` itself, with a time limit of its own, gets no result at all. Treat that as `unknown`: the command may still be running. Do not resend the input; run `iph read`, which waits for whatever is still running.
+
 The phone does not acknowledge touch reports. So results separate `sent` from `verified` (the screen was read again afterwards), and taps, typing and scrolls report `screen_changed`. When another app came to the front, `app_changed: true` is added.
 
 A tap that waited also reports `settled`: `true` when its last two readings agreed, so the returned screen was holding still (an unchanged screen counts), and `false` when the wait ran out first or a reading did not come back. On a slow link two variables in the daemon's environment tune the waits: `IPH_SETTLE_WAIT_MS` (5000 unless set) is how long after a tap its screen may take to hold still, and `IPH_INPUT_READ_WAIT_MS` (14000 unless set) is how long one reading taken after an input may wait before the command returns with that request still in flight (the phone typically takes about 1.1 s to answer, so a value near or under that makes every such reading give up). The daemon reads them when it starts, so run `iph stop` after changing them.
@@ -459,7 +461,7 @@ No. Touch and text input rely on `com.apple.coredevice.displayservice`, introduc
 
 ## How it is put together
 
-One `iph` call is one request over a Unix socket (`~/Library/Application Support/iph/<udid>.sock`) to a resident process (`iph daemon`, started by the first call). It keeps the tunnel, the accessibility subscription and the touch-input session open per phone and handles requests one at a time. It exits after 30 minutes without requests.
+One `iph` call is one request over a Unix socket (`~/Library/Application Support/iph/<udid>.sock`) to a resident process (`iph daemon`, started by the first call). It keeps the tunnel, the accessibility subscription and the touch-input session open per phone and handles requests one at a time. A request whose caller goes away while it waits for its turn (killed, or cut off by a time limit of its own) is not run; one that is already running finishes. It exits after 30 minutes without requests.
 
 ```
 iph (CLI) ─┐
