@@ -166,6 +166,8 @@ async fn collect(report: &mut Report, args: &Args, flag: Option<String>) -> Resu
         "IPH_INPUT_PRIME",
         "IPH_REUSE_MS",
         "IPH_REOPEN_GAP_MS",
+        "IPH_INPUT_READ_WAIT_MS",
+        "IPH_SETTLE_WAIT_MS",
         "IPH_PCAP",
         "IPH_DUMP_DIR",
         "USBMUXD_SOCKET_ADDRESS",

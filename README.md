@@ -208,6 +208,8 @@ A pending read returns `ok: true` and CLI exit code 3 so that shell chains stop 
 
 The phone does not acknowledge touch reports. So results separate `sent` from `verified` (the screen was read again afterwards), and taps, typing and scrolls report `screen_changed`. When another app came to the front, `app_changed: true` is added.
 
+A tap that waited also reports `settled`: `true` when its last two readings agreed, so the returned screen was holding still (an unchanged screen counts), and `false` when the wait ran out first or a reading did not come back. On a slow link two variables in the daemon's environment tune the waits: `IPH_SETTLE_WAIT_MS` (5000 unless set) is how long after a tap its screen may take to hold still, and `IPH_INPUT_READ_WAIT_MS` (14000 unless set) is how long one reading taken after an input may wait before the command returns with that request still in flight (the phone typically takes about 1.1 s to answer, so a value near or under that makes every such reading give up). The daemon reads them when it starts, so run `iph stop` after changing them.
+
 For `type`, `ok: true` / `outcome: "done"` means the command completed, and `sent: true` means the input keys were sent. **`verified: true` keeps its meaning of reading the field's value afterwards; it does not prove the intended text was entered.** Apps can format, mask, correct or clear pasted text, so no exact match with the requested text is required.
 
 | `type` result | Observation |
