@@ -300,7 +300,9 @@ impl Selector {
         true
     }
 
-    /// All matches in reading order. `index` picks one of them.
+    /// All matches in reading order. `index` picks one of the distinct tap
+    /// targets (see `dedupe_targets`), so it counts the same list a caller
+    /// sees after de-duplicating; without `index` the raw matches are kept.
     pub fn find<'a>(&self, screen: &'a Screen) -> Vec<&'a Element> {
         let containers: Option<Vec<&Element>> = self.within.as_ref().map(|w| w.find(screen));
         let mut out: Vec<&Element> = screen
@@ -313,7 +315,7 @@ impl Selector {
             })
             .collect();
         if let Some(i) = self.index {
-            out = out.get(i).map(|e| vec![*e]).unwrap_or_default();
+            out = dedupe_targets(out).get(i).map(|e| vec![*e]).unwrap_or_default();
         }
         out
     }
@@ -495,6 +497,44 @@ mod tests {
         assert_eq!(one.len(), 1);
         assert_eq!(one[0].id, "b");
         assert_eq!(dedupe_targets(vec![&a, &b, &c]).len(), 2);
+    }
+
+    /// A static text and a button over one spot (the same tap target), then a
+    /// second button elsewhere.
+    fn screen_with_duplicate_target() -> Screen {
+        let mut s = screen();
+        s.elements.push(el("t", "text", "메인", (20.0, 100.0, 390.0, 50.0)));
+        s.elements.push(el("u", "button", "메인", (20.0, 100.0, 390.0, 50.0)));
+        s.elements.push(el("v", "button", "메인", (20.0, 300.0, 390.0, 50.0)));
+        s
+    }
+
+    fn found(sel: &str, s: &Screen) -> Vec<String> {
+        Selector::parse(sel).unwrap().find(s).iter().map(|e| e.id.clone()).collect()
+    }
+
+    #[test]
+    fn index_counts_distinct_tap_targets() {
+        let s = screen_with_duplicate_target();
+        assert_eq!(found("label=\"메인\" index=1", &s), vec!["v"]);
+    }
+
+    #[test]
+    fn index_past_the_distinct_matches_finds_nothing() {
+        let s = screen_with_duplicate_target();
+        assert!(found("label=\"메인\" index=2", &s).is_empty());
+    }
+
+    #[test]
+    fn index_zero_prefers_the_actionable_duplicate() {
+        let s = screen_with_duplicate_target();
+        assert_eq!(found("label=\"메인\" index=0", &s), vec!["u"]);
+    }
+
+    #[test]
+    fn without_index_find_keeps_the_raw_matches() {
+        let s = screen_with_duplicate_target();
+        assert_eq!(found("label=\"메인\"", &s), vec!["t", "u", "v"]);
     }
 
     #[test]
