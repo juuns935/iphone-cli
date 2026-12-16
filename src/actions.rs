@@ -758,7 +758,8 @@ impl Session {
     /// then holds still, as a browser waits for a page to load. The phone
     /// sends no event when a screen comes up, so "came up" is two readings in
     /// a row that agree. A screen that does not change within `CHANGE_WAIT`,
-    /// or keeps moving until `SETTLE_WAIT`, comes back as it is then.
+    /// or keeps moving until the settle wait (`SETTLE_WAIT`, or
+    /// `IPH_SETTLE_WAIT_MS`), comes back as it is then.
     pub(crate) async fn observe_settled(
         &mut self,
         since: Instant,
@@ -775,7 +776,7 @@ impl Session {
         if latest.1.signature() == before {
             return Some(latest);
         }
-        while since.elapsed() < SETTLE_WAIT {
+        while since.elapsed() < self.settle_wait {
             let Ok(next) = self.read_after_input().await else {
                 break;
             };

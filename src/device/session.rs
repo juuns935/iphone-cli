@@ -172,6 +172,9 @@ pub struct Session {
     /// gives up then leaves its request in flight, as one that gives up at
     /// `READ_TIMEOUT` does.
     pub(crate) input_read_wait: Duration,
+    /// How long after a tap its screen may take to hold still
+    /// (`IPH_SETTLE_WAIT_MS`, `SETTLE_WAIT` unless set).
+    pub(crate) settle_wait: Duration,
 }
 
 /// A file URL or path as a plain path without a trailing slash.
@@ -278,6 +281,10 @@ impl Session {
             touchscreens,
             displays: None,
             input_read_wait: wait_override(std::env::var("IPH_INPUT_READ_WAIT_MS").ok().as_deref(), READ_TIMEOUT),
+            settle_wait: wait_override(
+                std::env::var("IPH_SETTLE_WAIT_MS").ok().as_deref(),
+                crate::actions::SETTLE_WAIT,
+            ),
         }
     }
 
