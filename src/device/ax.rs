@@ -549,6 +549,7 @@ fn accept(state: &Arc<Mutex<AxState>>, dump: Dump, arrived: Instant) -> bool {
 mod tests {
     use super::*;
     use crate::actions::ReadArgs;
+    use crate::ax::tree::Screen;
     use crate::device::session::{Fresh, Session};
 
     fn subscription() -> (AxSub, mpsc::UnboundedReceiver<Cmd>) {
@@ -945,5 +946,66 @@ mod tests {
         let start = tokio::time::Instant::now();
         assert!(session.observe_with(Instant::now(), Duration::ZERO, false).await.is_none());
         assert!(start.elapsed().abs_diff(READ_TIMEOUT) < Duration::from_millis(50));
+    }
+
+    fn sized(height: u64) -> Dump {
+        let mut tree = dump(DumpKind::Initial, false);
+        let app = tree.elements.get_mut(&tree.applications[0]).unwrap();
+        app.attrs.insert(crate::ax::attrs::FRAME, Ka::Obj {
+            class: "NSValue".into(),
+            fields: vec![("NS.rectval".into(), Ka::Str(format!("{{{{0, 0}}, {{430, {height}}}}}")))],
+        });
+        tree
+    }
+
+    /// A phone that answers every request with `sized(height(n))`, `n` being
+    /// the number of requests so far.
+    async fn answer_with(
+        mut rx: mpsc::UnboundedReceiver<Cmd>,
+        state: Arc<Mutex<AxState>>,
+        notify: watch::Sender<u64>,
+        height: impl Fn(u64) -> u64,
+    ) {
+        let mut n = 0;
+        while let Some(Cmd::Subscribe) = rx.recv().await {
+            let asked = state.lock().unwrap().asked_at.unwrap();
+            accept(&state, sized(height(n)), asked + ANSWER_AT_LEAST);
+            n += 1;
+            notify.send(n).unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn settled_reports_whether_the_last_two_readings_agreed() {
+        use crate::actions::CHANGE_WAIT;
+        let signature = |h| Screen::build_on(&sized(h), Default::default(), None).signature();
+        let before = signature(100);
+        // Answers are `first + step * n` high. The waits are measured on the
+        // real clock, which a paused test clock does not advance: the settle
+        // wait is long where the readings agree at once and short where they
+        // never do, and the wait for a change is already over for the screen
+        // that never changes.
+        for (first, step, ago, wait, expect) in [
+            (200, 0, Duration::ZERO, Duration::from_secs(60), true),
+            (200, 1, Duration::ZERO, Duration::from_millis(100), false),
+            (100, 0, CHANGE_WAIT, Duration::from_secs(60), true),
+        ] {
+            let (mut ax, rx) = subscription();
+            let (notify, changed) = watch::channel(0);
+            ax.changed = changed;
+            let state = ax.state.clone();
+            let mut session = Session::new("test".into(), Default::default());
+            session.ax = Some(ax);
+            session.settle_wait = wait;
+            let phone = answer_with(rx, state, notify, move |n| first + step * n);
+            let since = Instant::now().checked_sub(ago).unwrap();
+            let client = session.observe_settled(since, &before);
+            let ((_, screen), settled) = tokio::select! {
+                _ = phone => unreachable!(),
+                got = client => got.unwrap(),
+            };
+            assert_eq!(screen.signature() != before, first != 100, "first {first}, step {step}");
+            assert_eq!(settled, expect, "first {first}, step {step}");
+        }
     }
 }
