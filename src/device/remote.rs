@@ -90,12 +90,22 @@ pub(crate) async fn pair(
     Ok(record)
 }
 
+// Both RemotePairing sockets carry small writes (control messages, tunnelled
+// HID reports); Nagle would hold each one back until the previous is ACKed,
+// which costs a full round trip per input on a high-latency link. The option
+// is a latency hint, so a failure to set it must not fail the connection.
+async fn connect(addr: std::net::SocketAddr) -> std::io::Result<TcpStream> {
+    let stream = TcpStream::connect(addr).await?;
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
+
 async fn control(
     endpoint: RemoteAddress,
 ) -> Result<RemotePairingClient<RpPairingSocket<Box<dyn ReadWrite>>>> {
     let control = step(
         "RemotePairing connect",
-        TcpStream::connect(endpoint.address.socket_addr(endpoint.port.get())),
+        connect(endpoint.address.socket_addr(endpoint.port.get())),
     )
     .await?;
     let socket: Box<dyn ReadWrite> = Box::new(control);
@@ -139,7 +149,7 @@ pub(crate) async fn open(endpoint: RemoteAddress, record: &mut RpPairingFile) ->
     let listener = step("RemotePairing createListener", client.create_tcp_listener()).await?;
     let stream = step(
         "RemotePairing tunnel connect",
-        TcpStream::connect(endpoint.address.socket_addr(listener)),
+        connect(endpoint.address.socket_addr(listener)),
     )
     .await?;
     let tunnel = step(
@@ -189,6 +199,13 @@ pub(crate) fn identity(rsd: &RsdHandshake) -> Option<Identity> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn connect_disables_nagle() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = connect(listener.local_addr().unwrap()).await.unwrap();
+        assert!(stream.nodelay().unwrap());
+    }
 
     #[tokio::test]
     async fn preflight_requires_a_remote_pairing_handshake_not_just_an_open_port() {
