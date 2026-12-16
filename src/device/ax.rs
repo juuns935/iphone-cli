@@ -549,7 +549,7 @@ fn accept(state: &Arc<Mutex<AxState>>, dump: Dump, arrived: Instant) -> bool {
 mod tests {
     use super::*;
     use crate::actions::ReadArgs;
-    use crate::device::session::Session;
+    use crate::device::session::{Fresh, Session};
 
     fn subscription() -> (AxSub, mpsc::UnboundedReceiver<Cmd>) {
         let (cmd, rx) = mpsc::unbounded_channel();
@@ -893,5 +893,57 @@ mod tests {
         assert!(ax.pending().is_none());
         assert!(!ax.matches_request(id));
         assert!(ax.request().is_err());
+    }
+    #[test]
+    fn wait_override_parses_milliseconds() {
+        use crate::device::session::{READ_TIMEOUT, wait_override};
+        assert_eq!(wait_override(Some("5000"), READ_TIMEOUT), Duration::from_secs(5));
+        assert_eq!(wait_override(Some(" 5000\n"), READ_TIMEOUT), Duration::from_secs(5));
+        for bad in [None, Some(""), Some("abc"), Some("0"), Some("-5"), Some("5 s")] {
+            assert_eq!(wait_override(bad, READ_TIMEOUT), READ_TIMEOUT, "{bad:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn input_reading_gives_up_at_its_limit_and_stays_in_flight() {
+        let (ax, mut rx) = subscription();
+        let mut session = Session::new("test".into(), Default::default());
+        session.ax = Some(ax);
+        session.input_read_wait = Duration::from_secs(5);
+        let start = tokio::time::Instant::now();
+        let reading = session.observe_with(Instant::now(), Duration::ZERO, false).await;
+        assert!(reading.is_none());
+        assert!(start.elapsed().abs_diff(Duration::from_secs(5)) < Duration::from_millis(50));
+        let id = session.ax.as_ref().unwrap().pending().unwrap().id;
+        // The same limit through the reading itself: the pending error a
+        // 14 s wait gives, naming the request that is still in flight.
+        let failure = session
+            .screen_within(Fresh::Force, false, Default::default(), None, session.input_read_wait)
+            .await
+            .unwrap_err();
+        assert_eq!(failure.code, "ax_timeout");
+        assert_eq!(failure.extra["ax_pending"], true);
+        assert_eq!(failure.extra["request_id"], id.to_string());
+        assert!(start.elapsed().abs_diff(Duration::from_secs(10)) < Duration::from_millis(50));
+        // A plain read joins that request and keeps the full wait.
+        let plain = session.cmd_read(Default::default()).await.unwrap_err();
+        assert_eq!(plain.extra["request_id"], id.to_string());
+        assert!(start.elapsed().abs_diff(Duration::from_secs(24)) < Duration::from_millis(50));
+        assert_eq!(session.ax_restarts, 0);
+        assert!(session.ax.as_ref().unwrap().matches_request(id));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Subscribe)));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn default_limit_is_read_timeout() {
+        use crate::device::session::READ_TIMEOUT;
+        let (ax, _rx) = subscription();
+        let mut session = Session::new("test".into(), Default::default());
+        session.ax = Some(ax);
+        assert_eq!(session.input_read_wait, READ_TIMEOUT);
+        let start = tokio::time::Instant::now();
+        assert!(session.observe_with(Instant::now(), Duration::ZERO, false).await.is_none());
+        assert!(start.elapsed().abs_diff(READ_TIMEOUT) < Duration::from_millis(50));
     }
 }

@@ -69,6 +69,15 @@ pub fn reuse() -> Duration {
         .map(Duration::from_millis)
         .unwrap_or(REUSE)
 }
+
+/// A wait given in milliseconds by an environment variable, or `default` when
+/// the value is missing, not a number or zero.
+pub(crate) fn wait_override(value: Option<&str>, default: Duration) -> Duration {
+    value
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|ms| *ms > 0)
+        .map_or(default, Duration::from_millis)
+}
 /// A slice of daemon time. Only the waiter expires, never a live request.
 pub(super) const READ_TIMEOUT: Duration = Duration::from_secs(14);
 /// The phone's accessibility daemon is not ended more often than this.
@@ -158,6 +167,11 @@ pub struct Session {
     /// To ask which display is in use, kept between questions. Gone after an
     /// error and with the tunnel it runs on.
     displays: Option<DisplayInfo>,
+    /// How long a reading taken to observe an input may wait for the phone
+    /// (`IPH_INPUT_READ_WAIT_MS`, `READ_TIMEOUT` unless set). A reading that
+    /// gives up then leaves its request in flight, as one that gives up at
+    /// `READ_TIMEOUT` does.
+    pub(crate) input_read_wait: Duration,
 }
 
 /// A file URL or path as a plain path without a trailing slash.
@@ -263,6 +277,7 @@ impl Session {
             capture: None,
             touchscreens,
             displays: None,
+            input_read_wait: wait_override(std::env::var("IPH_INPUT_READ_WAIT_MS").ok().as_deref(), READ_TIMEOUT),
         }
     }
 
@@ -530,7 +545,7 @@ impl Session {
     /// One reading of the screen as the raw dump plus its sequence number.
     /// `full` waits for the second pass (identifiers).
     pub async fn dump(&mut self, fresh: Fresh, full: bool) -> Res<(u64, Arc<Dump>)> {
-        self.dump_for(fresh, full, None).await
+        self.dump_for(fresh, full, None, READ_TIMEOUT).await
     }
 
     async fn dump_for(
@@ -538,6 +553,7 @@ impl Session {
         fresh: Fresh,
         full: bool,
         mut resume: Option<uuid::Uuid>,
+        limit: Duration,
     ) -> Res<(u64, Arc<Dump>)> {
         let mut started = Instant::now();
         let mut restarted = false;
@@ -583,7 +599,7 @@ impl Session {
                     let waiting = Instant::now();
                     let mut got = None;
                     while let Ok(at) = ax.request_or_join(resume.take()) {
-                        let left = READ_TIMEOUT.saturating_sub(waiting.elapsed());
+                        let left = limit.saturating_sub(waiting.elapsed());
                         if let Some(x) = ax.wait_arrived(at + ANSWER_AT_LEAST, left).await {
                             crate::device::ax::trace(|| {
                                 let ms = ax.latest_arrival()
@@ -603,7 +619,7 @@ impl Session {
                         got = ax.wait_arrived(at + ANSWER_AT_LEAST, Duration::ZERO).await;
                         // A ticket identifies exactly one request, even if it
                         // completed empty with time left in this wait.
-                        if retrieving || got.is_some() || waiting.elapsed() >= READ_TIMEOUT
+                        if retrieving || got.is_some() || waiting.elapsed() >= limit
                             || ax.empty_count() - empty_start >= EMPTY_LIMIT
                         {
                             break;
@@ -781,14 +797,14 @@ impl Session {
                 None if retrieving => return Ok((seq, dump)),
                 None => {
                     // A newer reading replaced this one: take that instead.
-                    if ax.seq() > seq && started.elapsed() < READ_TIMEOUT {
+                    if ax.seq() > seq && started.elapsed() < limit {
                         fresh = Fresh::MaxAge(Duration::from_secs(5));
                         continue;
                     }
                     // The second pass sometimes stays away (seen right after
                     // an input). Ask once more before going on without
                     // identifiers.
-                    if second_pass_retries < 1 && started.elapsed() < READ_TIMEOUT {
+                    if second_pass_retries < 1 && started.elapsed() < limit {
                         second_pass_retries += 1;
                         fresh = Fresh::Force;
                         continue;
@@ -808,7 +824,21 @@ impl Session {
         fresh: Fresh,
         full: bool,
         opts: BuildOptions,
+        resume: Option<uuid::Uuid>,
+    ) -> Res<(u64, Screen)> {
+        self.screen_within(fresh, full, opts, resume, READ_TIMEOUT).await
+    }
+
+    /// `screen_for` that waits at most `limit` for the phone's answer. Giving
+    /// up leaves the request in flight, the same pending `ax_timeout` as at
+    /// `READ_TIMEOUT`.
+    pub(crate) async fn screen_within(
+        &mut self,
+        fresh: Fresh,
+        full: bool,
+        opts: BuildOptions,
         mut resume: Option<uuid::Uuid>,
+        limit: Duration,
     ) -> Res<(u64, Screen)> {
         let mut fresh = fresh;
         let mut last = None;
@@ -817,7 +847,7 @@ impl Session {
         // without a size.
         let attempts = if resume.is_some() { 1 } else { 3 };
         for _ in 0..attempts {
-            let (seq, dump) = Box::pin(self.dump_for(fresh, full, resume.take())).await?;
+            let (seq, dump) = Box::pin(self.dump_for(fresh, full, resume.take(), limit)).await?;
             // A reading goes on without the display when the phone does not
             // say which is in use (it may be folding): it carries the reason,
             // and no gesture is sent on it.

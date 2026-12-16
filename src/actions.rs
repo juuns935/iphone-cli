@@ -705,6 +705,14 @@ impl Session {
         Ok(out)
     }
 
+    /// One reading taken to observe an input. It waits at most
+    /// `IPH_INPUT_READ_WAIT_MS` (14 s, `READ_TIMEOUT`, unless set) and then
+    /// gives up with the request still in flight.
+    async fn read_after_input(&mut self) -> Res<(u64, Screen)> {
+        let limit = self.input_read_wait;
+        self.screen_within(Fresh::Force, false, BuildOptions::default(), None, limit).await
+    }
+
     /// Read the screen after an input that began at `since`: wait `delay` for
     /// the screen to react, then ask the phone for a new dump.
     ///
@@ -722,7 +730,7 @@ impl Session {
         careful: bool,
     ) -> Option<(u64, Screen)> {
         tokio::time::sleep(delay).await;
-        let mut latest = self.screen(Fresh::Force, false, BuildOptions::default()).await.ok()?;
+        let mut latest = self.read_after_input().await.ok()?;
         let lately = since.checked_sub(UNASKED_MEMORY).unwrap_or(since);
         let chatty = self.ax.as_ref().is_some_and(|a| a.unasked_since(lately));
         if !careful && !chatty {
@@ -730,7 +738,7 @@ impl Session {
         }
         for _ in 0..2 {
             trace(|| "observe: reading again until two readings agree".into());
-            let Ok(next) = self.screen(Fresh::Force, false, BuildOptions::default()).await else {
+            let Ok(next) = self.read_after_input().await else {
                 break;
             };
             let same = next.1.signature() == latest.1.signature();
@@ -759,7 +767,7 @@ impl Session {
         let mut latest = self.observe(since, AFTER_TAP).await?;
         while latest.1.signature() == before && since.elapsed() < CHANGE_WAIT {
             trace(|| "observe: the screen has not changed yet; reading again".into());
-            match self.screen(Fresh::Force, false, BuildOptions::default()).await {
+            match self.read_after_input().await {
                 Ok(next) => latest = next,
                 Err(_) => return Some(latest),
             }
@@ -768,7 +776,7 @@ impl Session {
             return Some(latest);
         }
         while since.elapsed() < SETTLE_WAIT {
-            let Ok(next) = self.screen(Fresh::Force, false, BuildOptions::default()).await else {
+            let Ok(next) = self.read_after_input().await else {
                 break;
             };
             let same = next.1.signature() == latest.1.signature();
