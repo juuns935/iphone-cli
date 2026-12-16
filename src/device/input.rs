@@ -132,7 +132,17 @@ impl Drain {
                 let last = last_packet_ms.clone();
                 tokio::spawn(async move {
                     // The media itself is not needed; only that it keeps coming.
-                    while let Ok(packet) = s.recv().await {
+                    loop {
+                        let packet = match s.recv().await {
+                            Ok(p) => p,
+                            Err(e) => {
+                                // Always on: with the drain gone the media
+                                // goes idle and the next input reopens its
+                                // session, which should be traceable.
+                                eprintln!("[{}] media stream ended: {e:#}", crate::clock::now_utc());
+                                break;
+                            }
+                        };
                         let now = now_ms();
                         last.store(now, Ordering::Relaxed);
                         let _ = first.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);

@@ -856,12 +856,13 @@ impl Session {
         // A media stream that stopped delivering packets no longer holds the
         // phone's HID gate open.
         self.refresh_connection();
-        let stale = self
-            .input
-            .as_ref()
-            .is_some_and(|i| i.media_idle_ms().is_none_or(|ms| ms > 2500));
+        let idle = self.input.as_ref().map(|i| i.media_idle_ms());
+        let stale = idle.is_some_and(|ms| ms.is_none_or(|ms| ms > 2500));
         if (stale || self.input_suspect)
             && let Some(old) = self.input.take() {
+                // Always on: a reopen costs 3 to 4 s, and a loop of them has
+                // to be visible in the daemon log without `IPH_TRACE`.
+                eprintln!("[{}] {}", crate::clock::now_utc(), stale_input_line(idle.flatten(), self.input_suspect && !stale));
                 old.close().await;
                 self.input_closed_at = Some(Instant::now());
             }
@@ -1113,9 +1114,36 @@ async fn fetch_apps(mut svc: AppServiceClient<Box<dyn ReadWrite>>, streams: bool
     }
 }
 
+/// The daemon log line for closing an input session before reuse: how long
+/// the media has been quiet, and whether a failed input was the reason.
+fn stale_input_line(media_idle_ms: Option<u64>, suspect: bool) -> String {
+    let media = match media_idle_ms {
+        None => "media never arrived".to_string(),
+        Some(ms) => format!("last media packet {ms} ms ago"),
+    };
+    let why = if suspect { "suspect after a failed input" } else { "stale" };
+    format!("input session was {why} ({media}); closing it and opening a new one")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Session, Unaimed, ax_stall, plain_path, unaimed};
+    use super::{Session, Unaimed, ax_stall, plain_path, stale_input_line, unaimed};
+
+    #[test]
+    fn the_stale_input_line_says_never_or_how_long_ago_and_whether_input_was_suspect() {
+        assert_eq!(
+            stale_input_line(None, false),
+            "input session was stale (media never arrived); closing it and opening a new one"
+        );
+        assert_eq!(
+            stale_input_line(Some(4200), false),
+            "input session was stale (last media packet 4200 ms ago); closing it and opening a new one"
+        );
+        assert_eq!(
+            stale_input_line(Some(100), true),
+            "input session was suspect after a failed input (last media packet 100 ms ago); closing it and opening a new one"
+        );
+    }
 
     #[tokio::test]
     async fn a_reading_on_a_phone_not_known_to_have_two_displays_asks_for_no_display() {
