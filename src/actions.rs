@@ -705,6 +705,14 @@ impl Session {
         Ok(out)
     }
 
+    /// One reading taken to observe an input. It waits at most
+    /// `IPH_INPUT_READ_WAIT_MS` (14 s, `READ_TIMEOUT`, unless set) and then
+    /// gives up with the request still in flight.
+    async fn read_after_input(&mut self) -> Res<(u64, Screen)> {
+        let limit = self.input_read_wait;
+        self.screen_within(Fresh::Force, false, BuildOptions::default(), None, limit).await
+    }
+
     /// Read the screen after an input that began at `since`: wait `delay` for
     /// the screen to react, then ask the phone for a new dump.
     ///
@@ -722,7 +730,7 @@ impl Session {
         careful: bool,
     ) -> Option<(u64, Screen)> {
         tokio::time::sleep(delay).await;
-        let mut latest = self.screen(Fresh::Force, false, BuildOptions::default()).await.ok()?;
+        let mut latest = self.read_after_input().await.ok()?;
         let lately = since.checked_sub(UNASKED_MEMORY).unwrap_or(since);
         let chatty = self.ax.as_ref().is_some_and(|a| a.unasked_since(lately));
         if !careful && !chatty {
@@ -730,7 +738,7 @@ impl Session {
         }
         for _ in 0..2 {
             trace(|| "observe: reading again until two readings agree".into());
-            let Ok(next) = self.screen(Fresh::Force, false, BuildOptions::default()).await else {
+            let Ok(next) = self.read_after_input().await else {
                 break;
             };
             let same = next.1.signature() == latest.1.signature();
@@ -750,35 +758,40 @@ impl Session {
     /// then holds still, as a browser waits for a page to load. The phone
     /// sends no event when a screen comes up, so "came up" is two readings in
     /// a row that agree. A screen that does not change within `CHANGE_WAIT`,
-    /// or keeps moving until `SETTLE_WAIT`, comes back as it is then.
+    /// or keeps moving until the settle wait (`SETTLE_WAIT`, or
+    /// `IPH_SETTLE_WAIT_MS`), comes back as it is then. The flag says whether
+    /// the last two readings agreed (an unchanged screen agrees with the one
+    /// before the input).
     pub(crate) async fn observe_settled(
         &mut self,
         since: Instant,
         before: &[ElementSignature],
-    ) -> Option<(u64, Screen)> {
+    ) -> Option<((u64, Screen), bool)> {
         let mut latest = self.observe(since, AFTER_TAP).await?;
         while latest.1.signature() == before && since.elapsed() < CHANGE_WAIT {
             trace(|| "observe: the screen has not changed yet; reading again".into());
-            match self.screen(Fresh::Force, false, BuildOptions::default()).await {
+            match self.read_after_input().await {
                 Ok(next) => latest = next,
-                Err(_) => return Some(latest),
+                Err(_) => return Some((latest, false)),
             }
         }
         if latest.1.signature() == before {
-            return Some(latest);
+            return Some((latest, true));
         }
-        while since.elapsed() < SETTLE_WAIT {
-            let Ok(next) = self.screen(Fresh::Force, false, BuildOptions::default()).await else {
+        let mut settled = false;
+        while since.elapsed() < self.settle_wait {
+            let Ok(next) = self.read_after_input().await else {
                 break;
             };
             let same = next.1.signature() == latest.1.signature();
             latest = next;
             if same {
+                settled = true;
                 break;
             }
             trace(|| "observe: the screen is still moving; reading again".into());
         }
-        Some(latest)
+        Some((latest, settled))
     }
 
     /// Read the screen and find where to tap for each target. Fails without
@@ -908,10 +921,13 @@ impl Session {
             Gesture::Tap { on, at, hold: Duration::from_millis(args.long_ms.unwrap_or(50)) }
         };
         self.send_gesture(gesture).await?;
-        let after = if args.no_wait {
-            self.observe(input_began, AFTER_TAP).await
+        let (after, settled) = if args.no_wait {
+            (self.observe(input_began, AFTER_TAP).await, false)
         } else {
-            self.observe_settled(input_began, &before).await
+            match self.observe_settled(input_began, &before).await {
+                Some((reading, settled)) => (Some(reading), settled),
+                None => (None, false),
+            }
         };
         let changed = after.as_ref().map(|(_, s)| s.signature() != before);
         let app_change = after.as_ref().and_then(|(_, s)| app_changed(&screen, s));
@@ -927,6 +943,9 @@ impl Session {
             "x": (x * 10.0).round() / 10.0,
             "y": (y * 10.0).round() / 10.0,
         };
+        if !args.no_wait {
+            out.insert("settled".into(), json!(settled));
+        }
         if let Some(e) = element_json {
             out.insert("element".into(), e);
         }
